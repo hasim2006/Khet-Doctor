@@ -1,17 +1,21 @@
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
+import { randomUUID } from "node:crypto";
+import { SlidingWindowRateLimiter, validateAnalyzePayload } from "./server/security.js";
 
 dotenv.config();
+
+const analyzeRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
 
 async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  // Middleware to parse large JSON requests (for base64 images)
-  app.use(express.json({ limit: "50mb" }));
+  // Cap JSON body payload safely
+  app.use(express.json({ limit: "15mb" }));
 
   // API Route to check if server-side API key is configured
   app.get("/api/config", (req, res) => {
@@ -26,8 +30,20 @@ async function startServer() {
   // API Route for analyzing the crop
   app.post("/api/analyze-crop", async (req, res) => {
     try {
-      const { imageBase64, mimeType, language, context, isFollowUp, previousAnswers } = req.body;
-      const customApiKey = (req.headers["x-gemini-api-key"] as string) || req.body.apiKey;
+      const clientIp = (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.ip || "local";
+      const limitCheck = analyzeRateLimiter.check(clientIp);
+      if (!limitCheck.allowed) {
+        res.setHeader("Retry-After", String(limitCheck.retryAfterSeconds));
+        return res.status(429).json({ error: "Rate limit exceeded. Please retry shortly." });
+      }
+
+      const validated = validateAnalyzePayload(req.body);
+      if (!validated.data) {
+        return res.status(validated.status || 400).json({ error: validated.error });
+      }
+
+      const { imageBase64, mimeType, language, context, isFollowUp, previousAnswers } = validated.data;
+      const customApiKey = (req.headers["x-gemini-api-key"] as string) || req.body?.apiKey;
       const effectiveApiKey = (customApiKey || process.env.GEMINI_API_KEY || "").trim();
 
       if (!effectiveApiKey || effectiveApiKey === "MY_GEMINI_API_KEY") {
@@ -35,10 +51,6 @@ async function startServer() {
           error: "Gemini API key is not configured. Please add your GEMINI_API_KEY in the .env file or click the Key icon in the app header to enter it.",
           code: "MISSING_API_KEY"
         });
-      }
-
-      if (!imageBase64) {
-        return res.status(400).json({ error: "No image provided." });
       }
 
       const ai = new GoogleGenAI({
@@ -87,12 +99,9 @@ Schema details:
 
       const candidateModels = [
         process.env.GEMINI_MODEL,
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-flash-latest",
-        "gemini-3.6-flash",
-        "gemini-3.7-flash",
-        "gemini-3.1-pro-preview",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-2.5-pro",
       ].filter(Boolean) as string[];
 
       let response: any = null;
@@ -140,21 +149,16 @@ Schema details:
 
       res.json(parsedResult);
     } catch (error: any) {
-      console.error("Error calling Gemini API:", error);
-      let message = error.message || "Failed to analyze crop.";
-      try {
-        const parsed = JSON.parse(message);
-        if (parsed.error && parsed.error.message) {
-          message = parsed.error.message;
-        }
-      } catch {}
-
-      if (message.includes("Method doesn't allow unregistered callers") || message.includes("API Key or other form of API consumer identity")) {
-        message = "Invalid or missing Gemini API Key. Please provide a valid API key in .env or via the app header key settings.";
-      } else if (message.includes("quota") || message.includes("RESOURCE_EXHAUSTED") || message.includes("429")) {
-        message = "Google Gemini free tier request quota temporarily reached. Please try again in 1 minute.";
+      const requestId = `req_${randomUUID().slice(0, 8)}`;
+      console.error(`Error calling Gemini API (${requestId}):`, error);
+      let statusMessage = "Failed to analyze crop. Please try again.";
+      const rawMessage = typeof error?.message === "string" ? error.message : "";
+      if (rawMessage.includes("Method doesn't allow unregistered callers") || rawMessage.includes("API Key or other form of API consumer identity")) {
+        statusMessage = "Invalid or missing Gemini API Key. Please provide a valid API key in .env or via the app header key settings.";
+      } else if (rawMessage.includes("quota") || rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("429")) {
+        statusMessage = "Google Gemini free tier request quota temporarily reached. Please try again in 1 minute.";
       }
-      res.status(500).json({ error: message });
+      res.status(500).json({ error: statusMessage, requestId });
     }
   });
 

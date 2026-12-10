@@ -1,10 +1,9 @@
 import { GoogleGenAI, Type } from "@google/genai";
+import { resolveCorsHeaders, validateAnalyzePayload } from "../../server/security.js";
 
 export async function handler(event: any) {
   const headers = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-gemini-api-key",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    ...resolveCorsHeaders(event.headers?.origin || event.headers?.Origin),
     "Content-Type": "application/json",
   };
 
@@ -26,7 +25,16 @@ export async function handler(event: any) {
 
   try {
     const body = event.body ? JSON.parse(event.body) : {};
-    const { imageBase64, mimeType, language, context, isFollowUp, previousAnswers } = body;
+    const validated = validateAnalyzePayload(body);
+    if (!validated.data) {
+      return {
+        statusCode: validated.status || 400,
+        headers,
+        body: JSON.stringify({ error: validated.error }),
+      };
+    }
+
+    const { imageBase64, mimeType, language, context, isFollowUp, previousAnswers } = validated.data;
     const customApiKey = event.headers?.["x-gemini-api-key"] || body.apiKey;
     const effectiveApiKey = (customApiKey || process.env.GEMINI_API_KEY || "").trim();
 
@@ -37,14 +45,6 @@ export async function handler(event: any) {
         body: JSON.stringify({
           error: "Gemini API key is not configured.",
         }),
-      };
-    }
-
-    if (!imageBase64) {
-      return {
-        statusCode: 400,
-        headers,
-        body: JSON.stringify({ error: "No image provided." }),
       };
     }
 

@@ -1,4 +1,7 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
+import { resolveCorsHeaders, SlidingWindowRateLimiter, validateAnalyzePayload } from "../server/security.js";
+
+const rateLimiter = new SlidingWindowRateLimiter(20, 60_000);
 
 export const config = {
   maxDuration: 60,
@@ -10,14 +13,10 @@ export const config = {
 };
 
 export default async function handler(req: any, res: any) {
-  // CORS Headers
-  res.setHeader("Access-Control-Allow-Credentials", "true");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS,PATCH,DELETE,POST,PUT");
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, x-gemini-api-key, Authorization"
-  );
+  const corsHeaders = resolveCorsHeaders(req.headers?.origin);
+  for (const [k, v] of Object.entries(corsHeaders)) {
+    res.setHeader(k, v);
+  }
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
@@ -27,28 +26,35 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
 
+  const clientIp = (req.headers?.["x-forwarded-for"] as string)?.split(",")[0]?.trim() || "edge";
+  const limitCheck = rateLimiter.check(clientIp);
+  if (!limitCheck.allowed) {
+    res.setHeader("Retry-After", String(limitCheck.retryAfterSeconds));
+    return res.status(429).json({ error: "Rate limit exceeded. Please retry shortly." });
+  }
+
   try {
-    const { imageBase64, mimeType, language, context, isFollowUp, previousAnswers } = req.body || {};
+    const validated = validateAnalyzePayload(req.body);
+    if (!validated.data) {
+      return res.status(validated.status || 400).json({ error: validated.error });
+    }
+    const { imageBase64, mimeType, language, context, isFollowUp, previousAnswers } = validated.data;
     const customApiKey = (req.headers?.["x-gemini-api-key"] as string) || req.body?.apiKey;
     const serverKey = process.env.GEMINI_API_KEY;
     const effectiveApiKey = (customApiKey || serverKey || "").trim();
 
     if (!effectiveApiKey || effectiveApiKey === "MY_GEMINI_API_KEY") {
       return res.status(400).json({
-        error: "Gemini API key is not configured. Please click the 🔑 API Key button at the top of the app to enter your Google Gemini API key.",
+        error: "Gemini API key is not configured. Please click the API Key button at the top of the app to enter your Google Gemini API key.",
         code: "MISSING_API_KEY",
       });
     }
 
     if (effectiveApiKey.startsWith("AQ.")) {
       return res.status(400).json({
-        error: "Invalid API key format. The entered key appears to be an OAuth session token ('AQ...'). Google Gemini API keys must start with 'AIzaSy...'. Please get a free key from Google AI Studio (https://aistudio.google.com/apikey) and click the 🔑 Key button in the app.",
+        error: "Invalid API key format. Google Gemini API keys must start with 'AIzaSy...'.",
         code: "INVALID_KEY_FORMAT",
       });
-    }
-
-    if (!imageBase64) {
-      return res.status(400).json({ error: "No image provided. Please take or upload a crop photo." });
     }
 
     const ai = new GoogleGenAI({
